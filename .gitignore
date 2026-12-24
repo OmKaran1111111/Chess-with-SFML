@@ -1,0 +1,5 @@
+
+*.o
+Chess
+Chess.exe
+rules_test
