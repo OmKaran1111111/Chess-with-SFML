@@ -1,65 +1,49 @@
 #pragma once
-
-#include <fstream>
-#include <iostream>
-#include <SFML/Graphics.hpp>
+// Chess rules only: no SFML, so it can be tested on its own.
+#include <array>
+#include <map>
+#include <optional>
 #include <string>
 #include <vector>
-
-#include "Board.h"
 #include "Enums.hpp"
-#include "Square.h"
-#include "Move.h"
-//#include "PgnManager.h"
-#include "Player.h"
 
-using namespace std;
-using namespace sf;
+struct Piece { PieceType type; PlayerColour colour; };
+struct Move { int from = 0, to = 0; PieceType promotion = Queen; };
+
+// Squares are 0..63: rank * 8 + file, with a1 = 0.
+struct Position {
+    std::array<std::optional<Piece>, 64> board;
+    PlayerColour turn = White;
+    int castling = 15;    // 1 = K, 2 = Q, 4 = k, 8 = q
+    int enPassant = -1;   // square behind a pawn that just moved two
+    int halfmoves = 0;
+
+    static Position FromFen(const std::string& fen);
+    void Apply(const Move& m);
+    bool IsAttacked(int square, PlayerColour by) const;
+    bool InCheck(PlayerColour colour) const;
+    int KingSquare(PlayerColour colour) const;
+    std::vector<Move> LegalMoves() const;
+    // Where a piece could go once the opponent has moved (ignores blockers).
+    std::vector<int> PremoveTargets(int from) const;
+    std::string Key() const;
+};
 
 class Game {
 public:
-    bool IsComplete = false;
-    bool IsDraw = false;
-    vector<Move> Moves;
-    Player Players[2];
-    string Termination = "Incomplete";
+    Position position = Position::FromFen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -");
+    std::vector<std::string> history;  // moves in algebraic notation
+    std::string result;                // empty while the game is running
+    std::string reason;
 
-    Game();
-    Game(const string pgnFileName, const int boardSideLength, const Vector2f boardOffset);
-    Game(const string player1Name, const string player2Name, const int boardSideLength, const Vector2f boardOffset);
-
-    void HandleClick(const int x, const int y);
-    vector<Sprite> GetGameSprites() const;
+    Game() { seen[position.Key()] = 1; }
+    bool Over() const { return !result.empty(); }
+    std::vector<int> Targets(int from) const;
+    bool Play(const Move& m);  // false, and nothing changes, if illegal
+    void Resign();
 
 private:
-    Board board;
-    Vector2f boardOffset;
-    PlayerColour currentPlayerColour = White;
-    vector<Piece*> pieces;
-
-    bool canCastle(const Square* newSquare) const;
-    void completeTurn();
-    void deselectPiece(Piece* piece);
-    Piece* getCastlingRook(const bool isKingsideCastle, const bool isQueensideCastle) const;
-    Square* getCastlingRookFinalSquare(const bool isKingsideCastle, const bool isQueensideCastle) const;
-    Piece* getCurrentPlayersKing() const;
-    Square* getCurrentPlayersKingsSquare() const;
-    vector<Piece*> getCurrentPlayersPieces() const;
-    vector<Piece*> getOpponentPieces() const;
-    vector<Piece*> getPiecesInPlay() const;
-    Piece* getPieceOnSquare(const Square* square) const;
-    Piece* getSelectedPiece() const;
-    void initialise(const string player1Name, const string player2Name, const int boardSideLength, const Vector2f boardOffset);
-    bool insufficientMaterialExists() const;
-    bool moveIsValid(Piece* piece, Square* newSquare, bool& isKingsideCastle, bool& isQueensideCastle);
-    void movePiece(Piece* piece, Square* newSquare);
-    bool movePieceIfValid(Piece* piece, Square* newSquare);
-    bool piecesAreInTheWay(const Piece* piece, const Square* destination) const;
-    void placeMinorAndMajorPieces(const PlayerColour colour);
-    void placePawns(const PlayerColour colour);
-    void placePieces();
-    bool playerHasValidMoves();
-    Move populateMove(Piece* piece, Square* newSquare, const bool isKingsideCastle, const bool isQueensideCastle);
-    void revertMove(Move move);
-    bool squareIsAttacked(const Square* square) const;
+    std::map<std::string, int> seen;
+    std::string Notation(const Move& m) const;
+    bool InsufficientMaterial() const;
 };

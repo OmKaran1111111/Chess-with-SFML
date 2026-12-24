@@ -1,791 +1,256 @@
 #include "Game.h"
+#include <cctype>
+#include <cstdlib>
+#include <sstream>
 
-using namespace std;
-using namespace sf;
-
-Game::Game() {}
-
-Game::Game(const string player1Name, const string player2Name, const int boardSideLength, const Vector2f boardOffset)
-{
-    this->initialise(player1Name, player2Name, boardSideLength, boardOffset);
+namespace {
+PlayerColour other(PlayerColour c) { return c == White ? Black : White; }
+bool inside(int f, int r) { return f >= 0 && f < 8 && r >= 0 && r < 8; }
+const int knightSteps[8][2] = {{1,2},{2,1},{2,-1},{1,-2},{-1,-2},{-2,-1},{-2,1},{-1,2}};
+const int lines[8][2] = {{1,0},{-1,0},{0,1},{0,-1},{1,1},{1,-1},{-1,1},{-1,-1}};  // 4 straight, 4 diagonal
+std::string name(int s) { return {char('a' + s % 8), char('1' + s / 8)}; }
 }
 
-void Game::HandleClick(const int x, const int y)
-{
-    if (x < this->boardOffset.x ||
-        y < this->boardOffset.y ||
-        x > this->boardOffset.x + this->board.boardSideLength ||
-        y > this->boardOffset.y + this->board.boardSideLength)
-    {
-        return;
-    }
-
-    Square *clickedSquare = this->board.GetSquareAtPixel(x - this->boardOffset.x, y - this->boardOffset.y);
-    Piece *pieceOnSquare = this->getPieceOnSquare(clickedSquare);
-    Piece *selectedPiece = this->getSelectedPiece();
-
-    if (pieceOnSquare != NULL && pieceOnSquare->colour == this->currentPlayerColour)
-    {
-        this->deselectPiece(selectedPiece);
-        this->board.DeselectSquare();
-        pieceOnSquare->isSelected = true;
-        this->board.HighlightSquare(clickedSquare);
-    }
-    else if (selectedPiece != NULL)
-    {
-        if (this->movePieceIfValid(selectedPiece, clickedSquare))
-        {
-            this->completeTurn();
-        }
-        else
-        {
-            this->deselectPiece(selectedPiece);
-            this->board.DeselectSquare();
+Position Position::FromFen(const std::string& fen) {
+    Position p;
+    std::istringstream in(fen);
+    std::string placement, turn, rights, ep;
+    in >> placement >> turn >> rights >> ep;
+    int f = 0, r = 7;
+    for (char c : placement) {
+        if (c == '/') { f = 0; --r; }
+        else if (std::isdigit(static_cast<unsigned char>(c))) f += c - '0';
+        else {
+            auto type = static_cast<PieceType>(std::string("pnbrqk").find(static_cast<char>(std::tolower(c))));
+            p.board[r * 8 + f++] = Piece{type, std::isupper(static_cast<unsigned char>(c)) ? White : Black};
         }
     }
+    p.turn = turn == "b" ? Black : White;
+    p.castling = 0;
+    for (char c : rights) {
+        auto i = std::string("KQkq").find(c);
+        if (i != std::string::npos) p.castling |= 1 << i;
+    }
+    p.enPassant = (ep.size() == 2) ? (ep[1] - '1') * 8 + (ep[0] - 'a') : -1;
+    return p;
 }
 
-vector<Sprite> Game::GetGameSprites() const
-{
-    return board.GetBoardSprites(this->getPiecesInPlay(), currentPlayerColour, this->boardOffset);
+void Position::Apply(const Move& m) {
+    Piece piece = *board[m.from];
+    bool capture = board[m.to].has_value();
+    if (piece.type == Pawn && m.to == enPassant) {
+        board[m.from / 8 * 8 + m.to % 8].reset();
+        capture = true;
+    }
+    board[m.to] = piece;
+    board[m.from].reset();
+    if (piece.type == King && std::abs(m.to - m.from) == 2) {
+        int rook = m.to > m.from ? m.from + 3 : m.from - 4;
+        board[(m.from + m.to) / 2] = board[rook];
+        board[rook].reset();
+    }
+    if (piece.type == Pawn && (m.to / 8 == 0 || m.to / 8 == 7)) board[m.to]->type = m.promotion;
+
+    // Moving from, or onto, a king or rook home square ends those castling rights.
+    for (int s : {m.from, m.to}) {
+        if (s == 4) castling &= ~3;
+        if (s == 60) castling &= ~12;
+        if (s == 7) castling &= ~1;
+        if (s == 0) castling &= ~2;
+        if (s == 63) castling &= ~4;
+        if (s == 56) castling &= ~8;
+    }
+    enPassant = (piece.type == Pawn && std::abs(m.to - m.from) == 16) ? (m.from + m.to) / 2 : -1;
+    halfmoves = (piece.type == Pawn || capture) ? 0 : halfmoves + 1;
+    turn = other(turn);
 }
 
-bool Game::canCastle(const Square *newSquare) const
-{
-    Piece *king = this->getCurrentPlayersKing();
-
-    if (king->hasMoved || this->squareIsAttacked(king->currentSquare))
-    {
-        return false;
+bool Position::IsAttacked(int square, PlayerColour by) const {
+    int f = square % 8, r = square / 8;
+    auto is = [&](int x, int y, PieceType t) {
+        if (!inside(x, y)) return false;
+        const auto& p = board[y * 8 + x];
+        return p && p->colour == by && p->type == t;
+    };
+    int back = by == White ? -1 : 1;
+    if (is(f - 1, r + back, Pawn) || is(f + 1, r + back, Pawn)) return true;
+    for (auto& s : knightSteps) if (is(f + s[0], r + s[1], Knight)) return true;
+    for (int d = 0; d < 8; ++d) {
+        int x = f + lines[d][0], y = r + lines[d][1];
+        if (is(x, y, King)) return true;
+        while (inside(x, y) && !board[y * 8 + x]) { x += lines[d][0]; y += lines[d][1]; }
+        if (is(x, y, Queen) || is(x, y, d < 4 ? Rook : Bishop)) return true;
     }
+    return false;
+}
 
-    Square *passThroughSquare;
-    Piece *castlingRook = NULL;
+int Position::KingSquare(PlayerColour colour) const {
+    for (int s = 0; s < 64; ++s)
+        if (board[s] && board[s]->type == King && board[s]->colour == colour) return s;
+    return -1;
+}
 
-    if (newSquare->coordinate.file == 7)
-    {
-        passThroughSquare = this->getCastlingRookFinalSquare(true, false);
-        castlingRook = this->getCastlingRook(true, false);
-    }
-    else if (newSquare->coordinate.file == 3)
-    {
-        passThroughSquare = this->getCastlingRookFinalSquare(false, true);
-        castlingRook = this->getCastlingRook(false, true);
-    }
-    else
-    {
-        throw 6;
-    }
+bool Position::InCheck(PlayerColour c) const { return IsAttacked(KingSquare(c), other(c)); }
 
-    if (castlingRook == NULL || castlingRook->type != Rook || castlingRook->hasMoved)
-    {
-        return false;
-    }
+std::vector<Move> Position::LegalMoves() const {
+    std::vector<Move> moves;
+    auto add = [&](int from, int to) {
+        bool promotes = board[from]->type == Pawn && (to / 8 == 0 || to / 8 == 7);
+        Position next = *this;
+        next.Apply({from, to});
+        if (next.InCheck(turn)) return;
+        if (promotes) for (PieceType t : {Queen, Rook, Bishop, Knight}) moves.push_back({from, to, t});
+        else moves.push_back({from, to});
+    };
+    auto freeOrEnemy = [&](int s) { return !board[s] || board[s]->colour != turn; };
 
-    if (this->piecesAreInTheWay(king, castlingRook->currentSquare))
-    {
-        return false;
+    for (int from = 0; from < 64; ++from) {
+        if (!board[from] || board[from]->colour != turn) continue;
+        PieceType type = board[from]->type;
+        int f = from % 8, r = from / 8;
+        if (type == Pawn) {
+            int dir = turn == White ? 1 : -1, y = r + dir;
+            if (y < 0 || y > 7) continue;
+            if (!board[y * 8 + f]) {
+                add(from, y * 8 + f);
+                if (r == (turn == White ? 1 : 6) && !board[from + 16 * dir]) add(from, from + 16 * dir);
+            }
+            for (int x : {f - 1, f + 1}) {
+                if (x < 0 || x > 7) continue;
+                int to = y * 8 + x;
+                if ((board[to] && board[to]->colour != turn) || to == enPassant) add(from, to);
+            }
+        } else if (type == Knight || type == King) {
+            const auto& steps = type == Knight ? knightSteps : lines;
+            for (auto& s : steps) {
+                int x = f + s[0], y = r + s[1];
+                if (inside(x, y) && freeOrEnemy(y * 8 + x)) add(from, y * 8 + x);
+            }
+        } else {
+            for (int d = (type == Bishop ? 4 : 0); d < (type == Rook ? 4 : 8); ++d)
+                for (int x = f + lines[d][0], y = r + lines[d][1]; inside(x, y); x += lines[d][0], y += lines[d][1]) {
+                    if (freeOrEnemy(y * 8 + x)) add(from, y * 8 + x);
+                    if (board[y * 8 + x]) break;
+                }
+        }
+        if (type == King && from == (turn == White ? 4 : 60) && !InCheck(turn)) {
+            int bit = turn == White ? 1 : 4;
+            auto rook = [&](int s) { return board[s] && board[s]->type == Rook && board[s]->colour == turn; };
+            if ((castling & bit) && rook(from + 3) && !board[from + 1] && !board[from + 2] &&
+                !IsAttacked(from + 1, other(turn))) add(from, from + 2);
+            if ((castling & (bit << 1)) && rook(from - 4) && !board[from - 1] && !board[from - 2] &&
+                !board[from - 3] && !IsAttacked(from - 1, other(turn))) add(from, from - 2);
+        }
     }
+    return moves;
+}
 
-    if (this->squareIsAttacked(passThroughSquare))
-    {
-        return false;
+std::vector<int> Position::PremoveTargets(int from) const {
+    std::vector<int> out;
+    if (!board[from]) return out;
+    Piece p = *board[from];
+    int f = from % 8, r = from / 8, dir = p.colour == White ? 1 : -1;
+    for (int to = 0; to < 64; ++to) {
+        if (to == from) continue;
+        int dx = std::abs(to % 8 - f), dy = to / 8 - r, ay = std::abs(dy);
+        bool diagonal = dx == ay, straight = dx == 0 || dy == 0, ok = false;
+        switch (p.type) {
+            case Pawn:   ok = (dy == dir && dx <= 1) || (dx == 0 && dy == 2 * dir && r == (p.colour == White ? 1 : 6)); break;
+            case Knight: ok = dx * ay == 2; break;
+            case Bishop: ok = diagonal; break;
+            case Rook:   ok = straight; break;
+            case Queen:  ok = diagonal || straight; break;
+            case King:   ok = (dx <= 1 && ay <= 1) || (from == (p.colour == White ? 4 : 60) && dy == 0 && dx == 2); break;
+        }
+        if (ok) out.push_back(to);
     }
+    return out;
+}
 
-    if (this->squareIsAttacked(newSquare))
-    {
-        return false;
+std::string Position::Key() const {
+    std::string k;
+    for (const auto& p : board) k += p ? char('A' + p->type + (p->colour == White ? 0 : 6)) : '.';
+    k += char('0' + turn);
+    k += char('a' + castling);
+    // En passant only makes a position different if the capture is actually possible.
+    for (const Move& m : LegalMoves())
+        if (m.to == enPassant && board[m.from]->type == Pawn) { k += name(enPassant); break; }
+    return k;
+}
+
+std::vector<int> Game::Targets(int from) const {
+    std::vector<int> out;
+    for (const Move& m : position.LegalMoves())
+        if (m.from == from && (out.empty() || out.back() != m.to)) out.push_back(m.to);
+    return out;
+}
+
+std::string Game::Notation(const Move& m) const {
+    Piece p = *position.board[m.from];
+    if (p.type == King && std::abs(m.to - m.from) == 2) return m.to > m.from ? "O-O" : "O-O-O";
+    bool capture = position.board[m.to] || (p.type == Pawn && m.to == position.enPassant);
+    std::string s;
+    if (p.type != Pawn) {
+        s += "PNBRQK"[p.type];
+        bool twin = false, sameFile = false, sameRank = false;
+        for (const Move& o : position.LegalMoves())
+            if (o.to == m.to && o.from != m.from && position.board[o.from]->type == p.type) {
+                twin = true;
+                sameFile |= o.from % 8 == m.from % 8;
+                sameRank |= o.from / 8 == m.from / 8;
+            }
+        if (twin && (!sameFile || sameRank)) s += name(m.from)[0];
+        if (twin && sameFile) s += name(m.from)[1];
+    } else if (capture) s += name(m.from)[0];
+    if (capture) s += 'x';
+    s += name(m.to);
+    if (p.type == Pawn && (m.to / 8 == 0 || m.to / 8 == 7)) { s += '='; s += "PNBRQK"[m.promotion]; }
+    return s;
+}
+
+bool Game::InsufficientMaterial() const {
+    int knights = 0, bishops[2] = {0, 0};
+    for (int s = 0; s < 64; ++s) {
+        const auto& p = position.board[s];
+        if (!p || p->type == King) continue;
+        if (p->type == Knight) ++knights;
+        else if (p->type == Bishop) ++bishops[(s / 8 + s % 8) % 2];
+        else return false;
     }
+    int total = knights + bishops[0] + bishops[1];
+    // A lone minor piece, or only bishops that all share one square colour.
+    return total <= 1 || (knights == 0 && (bishops[0] == 0 || bishops[1] == 0));
+}
 
+bool Game::Play(const Move& m) {
+    if (Over()) return false;
+    bool legal = false;
+    bool promotes = position.board[m.from] && position.board[m.from]->type == Pawn && (m.to / 8 == 0 || m.to / 8 == 7);
+    for (const Move& o : position.LegalMoves())
+        legal |= o.from == m.from && o.to == m.to && (!promotes || o.promotion == m.promotion);
+    if (!legal) return false;
+
+    std::string text = Notation(m);
+    position.Apply(m);
+    bool check = position.InCheck(position.turn);
+    bool stuck = position.LegalMoves().empty();
+    if (check) text += stuck ? '#' : '+';
+    history.push_back(text);
+    int repeats = ++seen[position.Key()];
+
+    if (stuck && check) { result = position.turn == White ? "0-1" : "1-0"; reason = "Checkmate"; }
+    else {
+        if (stuck) reason = "Stalemate";
+        else if (InsufficientMaterial()) reason = "Insufficient material";
+        else if (repeats >= 3) reason = "Threefold repetition";
+        else if (position.halfmoves >= 100) reason = "Fifty-move rule";
+        if (!reason.empty()) result = "Draw";
+    }
     return true;
 }
 
-void Game::completeTurn()
-{
-    this->currentPlayerColour = currentPlayerColour == White ? Black : White;
-
-    if (this->squareIsAttacked(this->getCurrentPlayersKingsSquare()))
-    {
-        this->Moves.back().isCheck = true;
-    }
-
-    if (!this->playerHasValidMoves())
-    {
-        if (this->squareIsAttacked(this->getCurrentPlayersKingsSquare()))
-        {
-            int winnerIndex = this->currentPlayerColour == White ? 1 : 0;
-
-            this->Players[winnerIndex].hasWon = true;
-            this->Moves.back().isCheckmate = true;
-            this->IsComplete = true;
-
-            this->Termination = this->Players[winnerIndex].name;
-            this->Termination.append(" won by checkmate.");
-        }
-        else
-        {
-            this->IsComplete = true;
-            this->IsDraw = true;
-            this->Termination = "Draw by stalemate";
-        }
-    }
-
-    if (this->insufficientMaterialExists())
-    {
-        this->IsComplete = true;
-        this->IsDraw = true;
-        this->Termination = "Draw by insufficient material";
-    }
-
-    this->board.SwitchBoardOrientation();
-}
-
-void Game::deselectPiece(Piece *piece)
-{
-    if (piece != NULL)
-    {
-        piece->isSelected = false;
-    }
-}
-
-Piece *Game::getCastlingRook(const bool isKingsideCastle, const bool isQueensideCastle) const
-{
-    Coordinate castlingRookCordinate;
-    castlingRookCordinate.rank = this->currentPlayerColour == White ? 1 : 8;
-
-    if (isKingsideCastle)
-    {
-        castlingRookCordinate.file = 8;
-    }
-    else if (isQueensideCastle)
-    {
-        castlingRookCordinate.file = 1;
-    }
-
-    return this->getPieceOnSquare(this->board.GetSquareAtCoordinate(castlingRookCordinate));
-}
-
-Square *Game::getCastlingRookFinalSquare(const bool isKingsideCastle, const bool isQueensideCastle) const
-{
-    Coordinate castlingRookFinalCordinate;
-    castlingRookFinalCordinate.rank = this->currentPlayerColour == White ? 1 : 8;
-
-    if (isKingsideCastle)
-    {
-        castlingRookFinalCordinate.file = 6;
-    }
-    else if (isQueensideCastle)
-    {
-        castlingRookFinalCordinate.file = 4;
-    }
-
-    return this->board.GetSquareAtCoordinate(castlingRookFinalCordinate);
-}
-
-Piece *Game::getCurrentPlayersKing() const
-{
-    vector<Piece *> currentPlayersPieces = this->getCurrentPlayersPieces();
-
-    for (int i = 0; i < currentPlayersPieces.size(); i++)
-    {
-        if (currentPlayersPieces.at(i)->type == King)
-        {
-            return currentPlayersPieces.at(i);
-        }
-    }
-
-    return NULL;
-}
-
-Square *Game::getCurrentPlayersKingsSquare() const
-{
-    return this->getCurrentPlayersKing()->currentSquare;
-}
-
-vector<Piece *> Game::getCurrentPlayersPieces() const
-{
-    vector<Piece *> nonCapturedPieces = this->getPiecesInPlay();
-    vector<Piece *> currentPlayerPieces;
-
-    for (int i = 0; i < nonCapturedPieces.size(); i++)
-    {
-        if (nonCapturedPieces.at(i)->colour == this->currentPlayerColour)
-        {
-            currentPlayerPieces.push_back(nonCapturedPieces.at(i));
-        }
-    }
-
-    return currentPlayerPieces;
-}
-
-vector<Piece *> Game::getOpponentPieces() const
-{
-    vector<Piece *> nonCapturedPieces = this->getPiecesInPlay();
-    vector<Piece *> opponentPieces;
-
-    for (int i = 0; i < nonCapturedPieces.size(); i++)
-    {
-        if (nonCapturedPieces.at(i)->colour != this->currentPlayerColour)
-        {
-            opponentPieces.push_back(nonCapturedPieces.at(i));
-        }
-    }
-
-    return opponentPieces;
-}
-
-vector<Piece *> Game::getPiecesInPlay() const
-{
-    vector<Piece *> nonCapturedPieces;
-
-    for (int i = 0; i < this->pieces.size(); i++)
-    {
-        if (!pieces.at(i)->isCaptured)
-        {
-            nonCapturedPieces.push_back(pieces.at(i));
-        }
-    }
-    return nonCapturedPieces;
-}
-
-Piece *Game::getPieceOnSquare(const Square *square) const
-{
-    vector<Piece *> nonCapturedPieces = this->getPiecesInPlay();
-
-    for (int i = 0; i < nonCapturedPieces.size(); i++)
-    {
-        if (nonCapturedPieces.at(i)->currentSquare == square)
-        {
-            return nonCapturedPieces.at(i);
-        }
-    }
-
-    return NULL;
-}
-
-Piece *Game::getSelectedPiece() const
-{
-    vector<Piece *> nonCapturedPieces = this->getPiecesInPlay();
-
-    for (int i = 0; i < nonCapturedPieces.size(); i++)
-    {
-        if (nonCapturedPieces.at(i)->isSelected)
-        {
-            return nonCapturedPieces.at(i);
-        }
-    }
-
-    return NULL;
-}
-
-void Game::initialise(const string player1Name, const string player2Name, const int boardSideLength, const Vector2f boardOffset)
-{
-    this->board = Board(boardSideLength);
-    this->boardOffset = boardOffset;
-
-    this->Players[0].name = player1Name;
-    this->Players[0].colour = White;
-
-    this->Players[1].name = player2Name;
-    this->Players[1].colour = Black;
-
-    this->placePieces();
-}
-
-bool Game::insufficientMaterialExists() const
-{
-    vector<Piece *> piecesInPlay = this->getPiecesInPlay();
-
-    if (piecesInPlay.size() > 6)
-    {
-        return false;
-    }
-
-    if (piecesInPlay.size() == 2)
-    {
-        return true;
-    }
-
-    return false;
-}
-
-bool Game::moveIsValid(Piece *piece, Square *newSquare, bool &isKingsideCastle, bool &isQueensideCastle)
-{
-    vector<Coordinate> validMoveCoordinates = piece->ValidMoveCoordinates();
-    bool canMoveToNewSquare = false;
-
-    for (int i = 0; i < validMoveCoordinates.size(); i++)
-    {
-        Coordinate validMoveCoordinate = validMoveCoordinates.at(i);
-
-        if (validMoveCoordinate == newSquare->coordinate)
-        {
-            canMoveToNewSquare = true;
-            break;
-        }
-    }
-
-    if (!canMoveToNewSquare)
-    {
-        return false;
-    }
-
-    if (this->piecesAreInTheWay(piece, newSquare))
-    {
-        return false;
-    }
-
-    if (piece->type == Pawn)
-    {
-        if (piece->CoordinateIsOnSameFile(newSquare->coordinate) && newSquare->hasPiece)
-        {
-            return false;
-        }
-
-        if (!piece->CoordinateIsOnSameFile(newSquare->coordinate))
-        {
-            Piece *pieceToCapture = this->getPieceOnSquare(newSquare);
-
-            if (pieceToCapture == NULL)
-            {
-                Coordinate enPassantCoordinate(newSquare->coordinate.file, piece->currentSquare->coordinate.rank);
-                pieceToCapture = this->getPieceOnSquare(this->board.GetSquareAtCoordinate(enPassantCoordinate));
-
-                if (pieceToCapture != NULL && !pieceToCapture->capturableEnPassant)
-                {
-                    pieceToCapture = NULL;
-                }
-            }
-
-            if (pieceToCapture == NULL)
-            {
-                return false;
-            }
-        }
-    }
-
-    if (piece->type == King && !piece->hasMoved)
-    {
-        if (newSquare->coordinate.file == 7)
-        {
-            isKingsideCastle = true;
-
-            if (!this->canCastle(newSquare))
-            {
-                return false;
-            }
-        }
-        else if (newSquare->coordinate.file == 3)
-        {
-            isQueensideCastle = true;
-
-            if (!this->canCastle(newSquare))
-            {
-                return false;
-            }
-        }
-    }
-
-    Move move = this->populateMove(piece, newSquare, isKingsideCastle, isQueensideCastle);
-    this->movePiece(piece, newSquare);
-
-    if (this->squareIsAttacked(this->getCurrentPlayersKingsSquare()))
-    {
-        this->revertMove(move);
-        return false;
-    }
-
-    this->revertMove(move);
-
-    return true;
-}
-
-void Game::movePiece(Piece *piece, Square *newSquare)
-{
-    piece->currentSquare->hasPiece = false;
-    piece->currentSquare = newSquare;
-    piece->hasMoved = true;
-    newSquare->hasPiece = true;
-}
-
-bool Game::movePieceIfValid(Piece *piece, Square *newSquare)
-{
-    Move move;
-    vector<Piece *> piecesInPlay = this->getPiecesInPlay();
-    bool isKingsideCastle = false;
-    bool isQueensideCastle = false;
-
-    if (!this->moveIsValid(piece, newSquare, isKingsideCastle, isQueensideCastle))
-    {
-        return false;
-    }
-
-    move = this->populateMove(piece, newSquare, isKingsideCastle, isQueensideCastle);
-
-    this->movePiece(piece, newSquare);
-
-    if (isKingsideCastle || isQueensideCastle)
-    {
-        Piece *rook = this->getCastlingRook(isKingsideCastle, isQueensideCastle);
-        Square *square = this->getCastlingRookFinalSquare(isKingsideCastle, isQueensideCastle);
-
-        this->movePiece(rook, square);
-    }
-
-    for (int i = 0; i < piecesInPlay.size(); i++)
-    {
-        if (piecesInPlay.at(i) != piece)
-        {
-            piecesInPlay.at(i)->capturableEnPassant = false;
-        }
-    }
-
-    this->deselectPiece(piece);
-    this->board.DeselectSquare();
-
-    this->Moves.push_back(move);
-
-    return true;
-}
-
-bool Game::piecesAreInTheWay(const Piece *piece, const Square *destination) const
-{
-    if (piece->type == Knight)
-    {
-        return false;
-    }
-
-    int currentRank = piece->currentSquare->coordinate.rank;
-    int currentFile = piece->currentSquare->coordinate.file;
-    int destinationRank = destination->coordinate.rank;
-    int destinationFile = destination->coordinate.file;
-    Coordinate coordinate;
-
-    if (piece->CoordinateIsOnSameDiagonal(destination->coordinate))
-    {
-        if (currentRank < destinationRank)
-        {
-            if (currentFile < destinationFile)
-            {
-                for (int i = 1; i < destinationFile - currentFile; i++)
-                {
-                    coordinate.file = currentFile + i;
-                    coordinate.rank = currentRank + i;
-
-                    if (this->board.GetSquareAtCoordinate(coordinate)->hasPiece)
-                    {
-                        return true;
-                    }
-                }
-            }
-            else
-            {
-                for (int i = 1; i < currentFile - destinationFile; i++)
-                {
-                    coordinate.file = destinationFile + i;
-                    coordinate.rank = destinationRank - i;
-
-                    if (this->board.GetSquareAtCoordinate(coordinate)->hasPiece)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        else
-        {
-            if (currentFile < destinationFile)
-            {
-                for (int i = 1; i < destinationFile - currentFile; i++)
-                {
-                    coordinate.file = currentFile + i;
-                    coordinate.rank = currentRank - i;
-
-                    if (this->board.GetSquareAtCoordinate(coordinate)->hasPiece)
-                    {
-                        return true;
-                    }
-                }
-            }
-            else
-            {
-                for (int i = 1; i < currentFile - destinationFile; i++)
-                {
-                    coordinate.file = destinationFile + i;
-                    coordinate.rank = destinationRank + i;
-
-                    if (this->board.GetSquareAtCoordinate(coordinate)->hasPiece)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    else if (piece->CoordinateIsOnSameRank(destination->coordinate))
-    {
-        coordinate.rank = destinationRank;
-
-        if (currentFile < destinationFile)
-        {
-            for (int i = 1; i < destinationFile - currentFile; i++)
-            {
-                coordinate.file = currentFile + i;
-
-                if (this->board.GetSquareAtCoordinate(coordinate)->hasPiece)
-                {
-                    return true;
-                }
-            }
-        }
-        else
-        {
-            for (int i = 1; i < currentFile - destinationFile; i++)
-            {
-                coordinate.file = destinationFile + i;
-
-                if (this->board.GetSquareAtCoordinate(coordinate)->hasPiece)
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    else if (piece->CoordinateIsOnSameFile(destination->coordinate))
-    {
-        coordinate.file = destinationFile;
-
-        if (currentRank < destinationRank)
-        {
-            for (int i = 1; i < destinationRank - currentRank; i++)
-            {
-                coordinate.rank = currentRank + i;
-
-                if (this->board.GetSquareAtCoordinate(coordinate)->hasPiece)
-                {
-                    return true;
-                }
-            }
-        }
-        else
-        {
-            for (int i = 1; i < currentRank - destinationRank; i++)
-            {
-                coordinate.rank = destinationRank + i;
-
-                if (this->board.GetSquareAtCoordinate(coordinate)->hasPiece)
-                {
-                    return true;
-                }
-            }
-        }
-    }
-
-    return false;
-}
-
-void Game::placeMinorAndMajorPieces(PlayerColour colour)
-{
-    for (int i = 0; i < 8; i++)
-    {
-        Coordinate startingCoordinate;
-        startingCoordinate.file = i + 1;
-
-        startingCoordinate.rank = colour == White ? 1 : 8;
-
-        PieceType type;
-        switch (startingCoordinate.file)
-        {
-        case 1:
-        case 8:
-            type = Rook;
-            break;
-        case 2:
-        case 7:
-            type = Knight;
-            break;
-        case 3:
-        case 6:
-            type = Bishop;
-            break;
-        case 4:
-            type = Queen;
-            break;
-        case 5:
-            type = King;
-            break;
-        }
-
-        Square *startingSquare = this->board.GetSquareAtCoordinate(startingCoordinate);
-        startingSquare->hasPiece = true;
-        pieces.push_back(new Piece(colour, startingSquare, type));
-    }
-}
-
-void Game::placePawns(PlayerColour colour)
-{
-    for (int i = 0; i < 8; i++)
-    {
-        Coordinate startingCoordinate;
-        startingCoordinate.file = i + 1;
-
-        startingCoordinate.rank = colour == White ? 2 : 7;
-
-        Square *startingSquare = this->board.GetSquareAtCoordinate(startingCoordinate);
-        startingSquare->hasPiece = true;
-        pieces.push_back(new Piece(colour, startingSquare, Pawn));
-    }
-}
-
-void Game::placePieces()
-{
-    placePawns(White);
-    placePawns(Black);
-
-    placeMinorAndMajorPieces(White);
-    placeMinorAndMajorPieces(Black);
-}
-
-bool Game::playerHasValidMoves()
-{
-    vector<Piece *> currentPlayersPieces = this->getCurrentPlayersPieces();
-
-    for (int i = 0; i < currentPlayersPieces.size(); i++)
-    {
-        Piece *piece = currentPlayersPieces.at(i);
-        vector<Coordinate> validMoveCoordinates = piece->ValidMoveCoordinates();
-
-        for (int j = 0; j < validMoveCoordinates.size(); j++)
-        {
-            Square *square = this->board.GetSquareAtCoordinate(validMoveCoordinates.at(j));
-
-            if (square == NULL)
-            {
-                continue;
-            }
-
-            bool isKingsideCastle, isQueensideCastle;
-
-            if (this->moveIsValid(piece, square, isKingsideCastle, isQueensideCastle))
-            {
-                return true;
-            }
-        }
-    }
-
-    return false;
-}
-
-Move Game::populateMove(Piece *piece, Square *newSquare, const bool isKingsideCastle, const bool isQueensideCastle)
-{
-    Move move;
-
-    move.isFirstMove = !piece->hasMoved;
-    move.newSquare = newSquare;
-    move.oldSquare = piece->currentSquare;
-    move.piecePointer = piece;
-    move.piece = piece->Copy();
-
-    if (isKingsideCastle)
-    {
-        move.isKingsideCastle = true;
-        return move;
-    }
-    else if (isQueensideCastle)
-    {
-        move.isQueensideCastle = true;
-        return move;
-    }
-
-    Piece *pieceToCapture = this->getPieceOnSquare(newSquare);
-
-    if (piece->type == Pawn && pieceToCapture == NULL)
-    {
-        Coordinate enPassantCoordinate(piece->currentSquare->coordinate.rank, newSquare->coordinate.file);
-        pieceToCapture = this->getPieceOnSquare(this->board.GetSquareAtCoordinate(enPassantCoordinate));
-
-        if (pieceToCapture != NULL && !pieceToCapture->capturableEnPassant)
-        {
-            pieceToCapture = NULL;
-        }
-    }
-
-    if (pieceToCapture != NULL)
-    {
-        pieceToCapture->Capture();
-        move.isCapture = true;
-        move.capturedPiece = pieceToCapture;
-    }
-
-    if (piece->type == Pawn && !piece->hasMoved)
-    {
-        if ((this->currentPlayerColour == White && newSquare->coordinate.rank == 4) ||
-            (this->currentPlayerColour == Black && newSquare->coordinate.rank == 5))
-        {
-            piece->capturableEnPassant = true;
-        }
-    }
-
-    if (piece->type == Pawn)
-    {
-        if ((piece->colour == White && newSquare->coordinate.rank == 8) ||
-            (piece->colour == Black && newSquare->coordinate.rank == 1))
-        {
-            piece->Promote();
-            move.isPromotion = true;
-        }
-    }
-
-    return move;
-}
-
-void Game::revertMove(Move move)
-{
-    if (move.isPromotion)
-    {
-        move.piecePointer->type = Pawn;
-    }
-
-    if (move.isCapture)
-    {
-        move.capturedPiece->isCaptured = false;
-    }
-
-    if (move.isFirstMove)
-    {
-        move.piecePointer->hasMoved = false;
-    }
-
-    move.piecePointer->capturableEnPassant = false;
-    move.piecePointer->currentSquare->hasPiece = false;
-    move.piecePointer->currentSquare = move.oldSquare;
-    move.oldSquare->hasPiece = true;
-}
-
-bool Game::squareIsAttacked(const Square *square) const
-{
-    vector<Piece *> opponentPieces = this->getOpponentPieces();
-
-    for (int i = 0; i < opponentPieces.size(); i++)
-    {
-        vector<Coordinate> validMoveCoordinates = opponentPieces.at(i)->ValidMoveCoordinates();
-
-        for (int j = 0; j < validMoveCoordinates.size(); j++)
-        {
-            if (validMoveCoordinates.at(j) == square->coordinate)
-            {
-                if (opponentPieces.at(i)->type == Pawn &&
-                    opponentPieces.at(i)->currentSquare->coordinate.file == square->coordinate.file)
-                {
-                    continue;
-                }
-
-                if (!this->piecesAreInTheWay(opponentPieces.at(i), square))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
+void Game::Resign() {
+    if (Over()) return;
+    result = position.turn == White ? "0-1" : "1-0";
+    reason = "Resignation";
 }
