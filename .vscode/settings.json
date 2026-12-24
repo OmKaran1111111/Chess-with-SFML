@@ -1,0 +1,8 @@
+{
+    "files.associations": {
+        "iostream": "cpp",
+        "fstream": "cpp",
+        "format": "cpp",
+        "stdexcept": "cpp"
+    }
+}
